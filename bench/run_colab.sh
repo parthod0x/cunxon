@@ -80,6 +80,15 @@ if [ "$gate_fail" -ne 0 ]; then
 fi
 echo "EQUIVALENCE GATE PASSED (refactor stays within intrinsic FP-atomic nondeterminism)."
 
+echo "== UNIT TESTS (refactor, incl. input-validation hardening) =="
+cmake -S "$TMP/wt-ref" -B "$TMP/wt-ref/b_test" -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+      -DCUNXON_CUDA_ARCH="$ARCH" -DCUNXON_BUILD_EXAMPLES=OFF \
+      -DCUNXON_BUILD_SHARED=OFF -DCUNXON_BUILD_TESTS=ON >/dev/null 2>&1
+cmake --build "$TMP/wt-ref/b_test" -j --target test_cunxon >/dev/null 2>&1
+if ! "$TMP/wt-ref/b_test/test_cunxon"; then
+  echo "UNIT TESTS FAILED"; exit 1
+fi
+
 echo "== BENCHMARK (Release = --use_fast_math, real perf config) =="
 lib_base_be="$(build_lib "$TMP/wt-base" Release)"
 lib_ref_be="$(build_lib  "$TMP/wt-ref"  Release)"

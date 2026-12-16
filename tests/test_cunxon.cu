@@ -603,6 +603,52 @@ static bool test_sphere_layers()
 
 
 /* ---- main ----------------------------------------------------------------- */
+/* ============================================================================
+ *  Test: public-API input validation (degenerate sizes + out-of-range ports)
+ * ========================================================================== */
+static bool test_input_validation()
+{
+    TEST("input_validation");
+    cunxonContext_t ctx; EXPECT_OK(cunxonCreateContext(&ctx, 0, 31, 0));
+    cunxonNetwork_t net; EXPECT_OK(cunxonNetworkCreate(ctx, &net, "tv"));
+
+    cunxonNetworkParameters_t p; mk_params(p, 4, 16, 4);   /* n_total = 24 */
+    int sid = -1;
+
+    /* degenerate sphere sizes are rejected, not silently mis-allocated */
+    cunxonNetworkParameters_t neg = p; neg.num_hidden_neurons = -1;
+    EXPECT(cunxonNetworkAddSphere(net, "neg", CUNXON_SPHERE_SENSORY, &neg, &sid)
+           == CUNXON_ERR_INVALID_ARGUMENT);
+    cunxonNetworkParameters_t empty = p;
+    empty.num_input_neurons = 0; empty.num_hidden_neurons = 0;
+    empty.num_output_neurons = 0;
+    EXPECT(cunxonNetworkAddSphere(net, "empty", CUNXON_SPHERE_SENSORY, &empty, &sid)
+           == CUNXON_ERR_INVALID_ARGUMENT);
+
+    /* a valid sphere now adds cleanly (failed adds left no partial state) */
+    EXPECT_OK(cunxonNetworkAddSphere(net, "ok", CUNXON_SPHERE_SENSORY, &p, &sid));
+
+    /* out-of-range / negative port ids are rejected (would OOB the gather) */
+    int oob_ids[2] = {0, 24};                 /* 24 == n_total, out of range */
+    EXPECT(cunxonNetworkSetSphereInterface(net, sid, nullptr, 0, nullptr, 0,
+                                           nullptr, 0, oob_ids, 2)
+           == CUNXON_ERR_INVALID_ARGUMENT);
+    int neg_ids[1] = {-1};
+    EXPECT(cunxonNetworkSetSphereInterface(net, sid, neg_ids, 1, nullptr, 0,
+                                           nullptr, 0, nullptr, 0)
+           == CUNXON_ERR_INVALID_ARGUMENT);
+
+    /* valid ids are accepted */
+    int good[4] = {0, 1, 2, 3};
+    EXPECT_OK(cunxonNetworkSetSphereInterface(net, sid, good, 4, nullptr, 0,
+                                              nullptr, 0, good, 4));
+
+    EXPECT_OK(cunxonNetworkDestroy(net));
+    EXPECT_OK(cunxonDestroyContext(ctx));
+    PASS();
+}
+
+
 int main()
 {
     std::printf("=== cuNxon test suite ===\n");
@@ -618,6 +664,7 @@ int main()
     test_aigarth_improves();
     test_pattern_store_recall();
     test_sphere_layers();
+    test_input_validation();
 
     std::printf("\n=== %d passed, %d failed ===\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

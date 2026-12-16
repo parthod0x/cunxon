@@ -729,6 +729,16 @@ cunxonStatus_t cunxonNetworkAddSphere(cunxonNetwork_t net,
     if (!net || !params || !out_id) return CUNXON_ERR_INVALID_ARGUMENT;
     if (net->finalized) return CUNXON_ERR_ALREADY_FINALIZED;
 
+    /* Reject degenerate sizes: negative counts, or an empty sphere. Left
+     * unchecked these flow into device allocations and per-neuron divides
+     * (e.g. means over n_total) as negative/zero -> OOM-sized mallocs or UB. */
+    if (params->num_input_neurons  < 0 ||
+        params->num_hidden_neurons < 0 ||
+        params->num_output_neurons < 0 ||
+        (params->num_input_neurons + params->num_hidden_neurons
+         + params->num_output_neurons) <= 0)
+        return CUNXON_ERR_INVALID_ARGUMENT;
+
     SphereDev sd{};
     sd.kind = kind;
     cudaStreamCreateWithFlags(&sd.stream, cudaStreamNonBlocking);
@@ -767,6 +777,23 @@ cunxonStatus_t cunxonNetworkSetSphereInterface(cunxonNetwork_t net,
     if (sphere_id < 0 || sphere_id >= (int)net->spheres.size())
         return CUNXON_ERR_INVALID_SPHERE;
     SphereDev& sd = net->spheres[sphere_id];
+
+    /* Validate every port id is in [0, n_total) BEFORE uploading anything.
+     * Unchecked ids are a real OOB: the readout gather does tmp[ids[i]] on an
+     * n_total-sized buffer, and the inter-sphere / readout kernels index device
+     * state by these ids. Fail fast with no partial state mutation. */
+    auto ids_valid = [&](const int* h, int n) -> bool {
+        if (n < 0) return false;
+        if (n > 0 && !h) return false;
+        for (int i = 0; i < n; ++i)
+            if (h[i] < 0 || h[i] >= sd.n_total) return false;
+        return true;
+    };
+    if (!ids_valid(sensory_input_ids,  n_si) ||
+        !ids_valid(relay_input_ids,    n_ri) ||
+        !ids_valid(relay_output_ids,   n_ro) ||
+        !ids_valid(readout_output_ids, n_rd))
+        return CUNXON_ERR_INVALID_ARGUMENT;
 
     auto upload_idx = [&](const int* h, int n, int** d_out, int* n_out) {
         if (*d_out) { cudaFree(*d_out); *d_out = nullptr; }
