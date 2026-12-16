@@ -599,6 +599,9 @@ cunxonStatus_t allocate_sphere(SphereDev& sd,
     /* ---- Energy accumulator --------------------------------------------- */
     sd.d_energy = cu_malloc_init<float>(1, 0.f, stream); CHKM(sd.d_energy);
 
+    /* ---- Activity-stat reductions (device-resident, reused each step) ---- */
+    sd.d_stats = cu_malloc_init<float>(3, 0.f, stream); CHKM(sd.d_stats);
+
     /* ---- Default ports ---------------------------------------------------- */
     sd.port_in_sensory = nullptr;   sd.n_port_in_sensory = 0;
     sd.port_in_relay   = nullptr;   sd.n_port_in_relay   = 0;
@@ -634,6 +637,7 @@ void free_sphere(SphereDev& sd)
     F(sd.p_dev);
     F(sd.ext_in);
     F(sd.d_energy);
+    F(sd.d_stats);
 
     F(sd.port_in_sensory); F(sd.port_in_relay);
     F(sd.port_out_relay);  F(sd.port_out_readout);
@@ -948,26 +952,21 @@ static cunxonStatus_t step_impl(cunxonNetworkImpl_* net,
     }
     cudaStreamSynchronize(inter_stream);
 
-    /* (F+G+H) Activity stats -> neuromod -> membrane (per sphere) ---------- */
+    /* (F+G+H) Activity stats -> neuromod -> membrane (per sphere) ----------
+     * The 3 activity-stat reductions stay device-resident in sd.d_stats and
+     * are consumed on-device by k_neuromod_update (same stream, so ordered).
+     * This removes the former per-step cudaMalloc/cudaFree, the D2H copy and
+     * the cudaStreamSynchronize that previously serialised every sphere's
+     * stream against the host each step (defeating multi-sphere overlap). */
     for (auto& sd : net->spheres) {
-        /* tiny device buffer for the 3 reductions */
-        float* d_stats; cudaMalloc(&d_stats, 3*sizeof(float));
-        cudaMemsetAsync(d_stats, 0, 3*sizeof(float), sd.stream);
+        cudaMemsetAsync(sd.d_stats, 0, 3*sizeof(float), sd.stream);
 
         int tb = 256, nb = std::max(1, (sd.n_total + tb - 1)/tb);
         k_sphere_activity_stats<<<nb, tb, 0, sd.stream>>>(
-            sd.N, sd.n_total, d_stats, d_stats+1, d_stats+2);
-        float h_stats[3] = {0,0,0};
-        cudaMemcpyAsync(h_stats, d_stats, 3*sizeof(float),
-                        cudaMemcpyDeviceToHost, sd.stream);
-        cudaStreamSynchronize(sd.stream);
-        cudaFree(d_stats);
-        float mean_abs = (sd.n_total > 0) ? h_stats[0] / sd.n_total : 0.f;
-        float exc_frac = (sd.n_total > 0) ? h_stats[1] / sd.n_total : 0.f;
-        float chg_rate = (sd.n_total > 0) ? h_stats[2] / sd.n_total : 0.f;
+            sd.N, sd.n_total, sd.d_stats, sd.d_stats+1, sd.d_stats+2);
 
         k_neuromod_update<<<1, 1, 0, sd.stream>>>(
-            sd.M, sd.p_dev, dt_ms, mean_abs, exc_frac, chg_rate);
+            sd.M, sd.p_dev, dt_ms, sd.d_stats, sd.n_total);
 
         int n = sd.n_total;
         int nb2 = (n + tb - 1)/tb;

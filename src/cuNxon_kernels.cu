@@ -102,11 +102,18 @@ __device__ __forceinline__ float dev_receptor_activation(
 __global__ void k_neuromod_update(NeuromodFieldDev M,
                                   const cunxonNetworkParameters_t* p,
                                   float dt_ms,
-                                  float mean_activity,
-                                  float exc_fraction,
-                                  float state_change_rate)
+                                  const float* d_stats,   /* [sum|s|, sum_exc, sum_chg] */
+                                  int n_total)
 {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
+
+    /* Means are formed on-device from the activity-stat sums the stats kernel
+     * scattered this step (same stream, so already visible). This replaces the
+     * old per-step D2H copy + host division + scalar pass-back. */
+    const float inv_n = (n_total > 0) ? (1.f / (float)n_total) : 0.f;
+    const float mean_activity     = d_stats[0] * inv_n;
+    const float exc_fraction      = d_stats[1] * inv_n;
+    const float state_change_rate = d_stats[2] * inv_n;
 
     const float baseline[4] = {
         p->dopamine_baseline, p->serotonin_baseline,

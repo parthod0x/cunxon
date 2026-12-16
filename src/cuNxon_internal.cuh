@@ -132,6 +132,10 @@ struct SphereDev {
     float* ext_in;
     /* energy accumulator (float, reduced into host) */
     float* d_energy;
+    /* per-step activity-stat reductions [sum|s|, sum(s==+1), sum(s!=s_prev)],
+     * allocated once and kept device-resident so the neuromod update consumes
+     * them on-device — no per-step malloc / D2H copy / host sync. */
+    float* d_stats;
     /* per-sphere CUDA stream for parallel sphere execution */
     cudaStream_t stream;
 };
@@ -200,9 +204,8 @@ __global__ void k_oscillator_advance(OscillatorBankDev O, float dt_ms);
 __global__ void k_neuromod_update(NeuromodFieldDev M,
                                   const cunxonNetworkParameters_t* p,
                                   float dt_ms,
-                                  float mean_activity,
-                                  float exc_fraction,
-                                  float state_change_rate);
+                                  const float* d_stats,   /* [sum|s|, sum_exc, sum_chg] */
+                                  int n_total);
 
 /* --- Per-sphere reductions for neuromod stats: returns (mean|s|, exc%, dr) - */
 __global__ void k_sphere_activity_stats(const NeuronArraysDev N, int n_total,
