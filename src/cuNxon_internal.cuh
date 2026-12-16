@@ -130,6 +130,11 @@ struct SphereDev {
     int *port_out_readout,  n_port_out_readout;
     /* external input buffer (filled host-side each step) */
     float* ext_in;
+    /* host-cached sensory port ids (static after SetSphereInterface), so the
+     * per-step input scatter does not D2H-copy them every step. Lazily filled
+     * on first use; also re-synced if it ever disagrees with n_port_in_sensory
+     * (e.g. after NetworkLoad populates the device array directly). */
+    std::vector<int> h_port_in_sensory;
     /* energy accumulator (float, reduced into host) */
     float* d_energy;
     /* per-step activity-stat reductions [sum|s|, sum(s==+1), sum(s!=s_prev)],

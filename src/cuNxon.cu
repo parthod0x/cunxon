@@ -891,18 +891,21 @@ static cunxonStatus_t step_impl(cunxonNetworkImpl_* net,
         cudaMemsetAsync(sd.ext_in, 0, sd.n_total * sizeof(float), sd.stream);
         /* clear per-step energy accumulator */
         cudaMemsetAsync(sd.d_energy, 0, sizeof(float), sd.stream);
-        /* Place external inputs onto the SENSORY input port slots */
+        /* Place external inputs onto the SENSORY input port slots.
+         * Port ids are static after SetSphereInterface, so cache them host-side
+         * once instead of copying them D2H every step (removes a per-step host
+         * blocking memcpy on the common has-input path). */
         if (ext_inputs && ext_inputs[s] && sd.n_port_in_sensory > 0) {
-            /* host_data is dense [n_port_in_sensory] -> scatter via a tiny kernel */
-            /* For brevity, copy to a scratch buffer and use a 1-thread scatter.   */
-            std::vector<int> h_ids(sd.n_port_in_sensory);
-            cudaMemcpy(h_ids.data(), sd.port_in_sensory,
-                       sd.n_port_in_sensory * sizeof(int),
-                       cudaMemcpyDeviceToHost);
+            if ((int)sd.h_port_in_sensory.size() != sd.n_port_in_sensory) {
+                sd.h_port_in_sensory.resize(sd.n_port_in_sensory);
+                cudaMemcpy(sd.h_port_in_sensory.data(), sd.port_in_sensory,
+                           sd.n_port_in_sensory * sizeof(int),
+                           cudaMemcpyDeviceToHost);
+            }
             for (int k = 0; k < sd.n_port_in_sensory; ++k) {
                 float v = ext_inputs[s][k];
-                cudaMemcpyAsync(&sd.ext_in[h_ids[k]], &v, sizeof(float),
-                                cudaMemcpyHostToDevice, sd.stream);
+                cudaMemcpyAsync(&sd.ext_in[sd.h_port_in_sensory[k]], &v,
+                                sizeof(float), cudaMemcpyHostToDevice, sd.stream);
             }
         }
     }
