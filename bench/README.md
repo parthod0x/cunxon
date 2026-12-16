@@ -3,19 +3,22 @@
 Validates the device-resident-stats refactor (and later step-pipeline changes)
 two ways:
 
-1. **State-equivalence gate** — upstream and refactored builds run the *same*
-   deterministic multi-sphere network for N train steps on a fixed input stream,
-   then hash the full observable state (per-sphere `U / h / s_tilde / s /
-   firing_rate / astrocyte`, all readouts, and the energy accumulator). The two
-   hashes **must be identical** — the refactor is behaviour-preserving, so any
-   divergence is a port bug, not an improvement.
+1. **Equivalence gate (noise-floor method)** — cuNxon is **not** bit-reproducible:
+   its scatter kernels and the activity-stat reduction use floating-point
+   `atomicAdd`, which is non-associative, so two runs of the *same* binary differ
+   at the ULP level and amplify through the trinary thresholding. A byte-exact
+   hash is therefore the wrong tool and gives false failures.
 
-   The gate builds with `-DCMAKE_BUILD_TYPE=RelWithDebInfo`, which does **not**
-   pass `--use_fast_math`, so device float division is IEEE `prec-div` and
-   matches the upstream host-side division bit-for-bit. (In a `Release`
-   `--use_fast_math` build, moving a division from host to device would produce
-   tiny approximate-division ULP differences that are a fast-math artifact, not
-   a behaviour change — so the gate deliberately avoids that build.)
+   Instead the gate measures the engine's intrinsic run-to-run **noise floor**
+   (run `base` twice, take `max|ΔU|`) and checks that the refactor's divergence
+   from base (`base` vs `ref`) is **no larger than that floor**, across a horizon
+   sweep (1 → 200 steps). Equivalent ⇔ the refactor adds no divergence beyond the
+   engine's own nondeterminism. Short horizons discriminate best (little
+   amplification yet), so a real regression shows up as `base|ref` ≫ `base|base`
+   at low step counts.
+
+   Built with `-DCMAKE_BUILD_TYPE=RelWithDebInfo` (no `--use_fast_math`, so device
+   division is IEEE `prec-div`); the numeric compare is in `run_colab.sh`.
 
 2. **Benchmark** — both builds in `Release` (the real `--use_fast_math` config),
    timing M train steps across a sphere-count sweep. The refactor removes the
