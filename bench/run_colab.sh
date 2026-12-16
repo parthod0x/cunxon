@@ -14,7 +14,7 @@
 set -euo pipefail
 
 ARCH="${ARCH:-75}"
-STEPS_BENCH="${STEPS_BENCH:-400}"
+STEPS_BENCH="${STEPS_BENCH:-800}"
 SPHERES_BENCH="${SPHERES_BENCH:-1 2 4 8}"
 TMP="$(mktemp -d)"
 cp bench/equiv_bench.cu "$TMP/eb.cu"
@@ -86,12 +86,30 @@ lib_ref_be="$(build_lib  "$TMP/wt-ref"  Release)"
 compile_driver "$TMP/wt-base" "$lib_base_be" "$TMP/be_base"
 compile_driver "$TMP/wt-ref"  "$lib_ref_be"  "$TMP/be_ref"
 
-printf "%-10s %-14s %-14s %-10s\n" "spheres" "base steps/s" "ref steps/s" "speedup"
+# Shared Colab GPUs have high run-to-run variance, so take REPS interleaved
+# measurements (base,ref alternating to cancel thermal/tenant drift) and report
+# the MEDIAN with [min-max], plus a speedup from the medians. A single-shot
+# number is not a defensible perf claim.
+REPS="${REPS:-7}"
+echo "reps=$REPS  steps/rep=$STEPS_BENCH  (median[min-max])"
+printf "%-8s %-26s %-26s %-9s\n" "spheres" "base steps/s" "ref steps/s" "speedup"
 for ns in $SPHERES_BENCH; do
-  sb="$("$TMP/be_base" bench $ns $STEPS_BENCH 8 256 8 20 | grep -o '[0-9.]* steps/s' | grep -o '[0-9.]*')"
-  sr="$("$TMP/be_ref"  bench $ns $STEPS_BENCH 8 256 8 20 | grep -o '[0-9.]* steps/s' | grep -o '[0-9.]*')"
-  sp="$(awk "BEGIN{ if ($sb>0) printf \"%.2fx\", $sr/$sb; else print \"n/a\" }")"
-  printf "%-10s %-14s %-14s %-10s\n" "$ns" "$sb" "$sr" "$sp"
+  bvals=""; rvals=""
+  for r in $(seq 1 "$REPS"); do
+    b="$("$TMP/be_base" bench $ns $STEPS_BENCH 8 256 8 30 | grep -o '[0-9.]* steps/s' | grep -o '[0-9.]*')"
+    rr="$("$TMP/be_ref" bench $ns $STEPS_BENCH 8 256 8 30 | grep -o '[0-9.]* steps/s' | grep -o '[0-9.]*')"
+    bvals="$bvals $b"; rvals="$rvals $rr"
+  done
+  python3 - "$ns" "$bvals" "$rvals" <<'PY'
+import sys, statistics as st
+ns=sys.argv[1]
+b=[float(x) for x in sys.argv[2].split()]; r=[float(x) for x in sys.argv[3].split()]
+bm,rm=st.median(b),st.median(r)
+print("%-8s %-26s %-26s %-9s" % (
+    ns, f"{bm:.0f} [{min(b):.0f}-{max(b):.0f}]",
+        f"{rm:.0f} [{min(r):.0f}-{max(r):.0f}]",
+        f"{rm/bm:.2f}x" if bm>0 else "n/a"))
+PY
 done
 echo "== done =="
 git worktree remove -f "$TMP/wt-base" >/dev/null 2>&1 || true
