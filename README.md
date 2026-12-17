@@ -2,6 +2,46 @@
 
 **CUDA library and C API for building, training, and executing Multi-Neuraxon 2.0 networks on NVIDIA GPUs.**
 
+> **Fork notice.** This is a performance- and correctness-focused fork of
+> [DavidVivancos/Neuraxon](https://github.com/DavidVivancos/Neuraxon)'s `cuNxon`
+> (MIT, © David Vivancos & Jose Sanchez), maintained by **parthod0x**. The engine's
+> numerical behaviour and public API are unchanged; this fork removes avoidable
+> per-step host synchronisation and fixes a memory-safety bug. See **[PERF.md](PERF.md)**
+> for full methodology and numbers.
+
+## What this fork adds
+
+**Performance — ~1.3–1.4× train-step throughput (NVIDIA T4), numerically equivalent.**
+Three behaviour-preserving, API-unchanged optimizations to the per-step pipeline
+(`step_impl` in `src/cuNxon.cu`):
+
+* **device-resident activity stats** — drops a per-step `cudaMalloc → D2H → cudaStreamSynchronize → cudaFree` per sphere that only existed to divide 3 floats on the host;
+* **bit-exact on-device division** — forms the means on-device with `sum / n_total`, identical to the original host division in a prec-div build;
+* **host-cached sensory port IDs** — drops a per-step blocking `D2H` on the input path (the IDs are static after `SetSphereInterface`).
+
+| spheres | baseline (steps/s) | this fork (steps/s) | speedup |
+|--------:|-------------------:|--------------------:|:-------:|
+| 1 | 7044 | 8989 | 1.28× |
+| 2 | 5520 | 7577 | 1.37× |
+| 4 | 3032 | 4369 | 1.44× |
+| 8 | 1619 | 2250 | 1.39× |
+
+(median of 7 interleaved base/ref runs, 800 steps each; the base/ref ranges separate,
+so the win survives shared-GPU variance.) Equivalence is **proven, not assumed**: a
+determinism-aware gate shows the refactor is bit-identical at a 1-step horizon (zero
+numerical change) and stays within the engine's own FP-atomic noise floor across a
+1→200-step sweep. Full detail in [PERF.md](PERF.md).
+
+**Correctness — a memory-safety fix.** `cunxonSphereGetReadout` indexed the readout
+scratch buffer by raw port IDs (`out[i] = tmp[ids[i]]`) with no bound against `n_total`
+— an out-of-bounds read reachable from the public API with a mis-sized port map;
+degenerate (zero/negative) sphere sizes were also accepted. Both are now validated and
+rejected, with regression tests.
+
+Everything below this line is the upstream cuNxon documentation.
+
+---
+
 cuNxon is a from-scratch GPU implementation of the neural blueprint introduced in:
 
 1. D. Vivancos & J. Sanchez (2026). *Neuraxon V2.0: A New Neural Growth Computation Blueprint*. ICMLT'26 in print (Qubic Open Science.)
@@ -262,7 +302,7 @@ To replicate the paper's exact NAS configuration, plug your own NAS-found `(n_in
 
 ## Limitations / known caveats
 
-* The intra-step activity-stat reductions involve a small host roundtrip per sphere; very-large brains may benefit from keeping the device-resident scalars on-device until the end of the step.
+* ~~The intra-step activity-stat reductions involve a small host roundtrip per sphere; very-large brains may benefit from keeping the device-resident scalars on-device until the end of the step.~~ **Addressed in this fork** — the activity stats are now device-resident and the per-step host roundtrip/sync is removed (see [PERF.md](PERF.md)).
 * Aigarth's mutation rates are interpreted atm as Gaussian σ rather than as ternary +1/-1/0 sampling probabilities — see `docs/API.md` §7 for the precise semantics.
 
 ---
