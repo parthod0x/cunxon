@@ -958,11 +958,31 @@ static cunxonStatus_t step_impl(cunxonNetworkImpl_* net,
             sd.N, sd.S, n, sd.n_branches, sd.p_dev);
     }
 
-    /* sync per-sphere streams before inter-sphere phase */
-    for (auto& sd : net->spheres) cudaStreamSynchronize(sd.stream);
+    /* Cross-stream ordering WITHOUT a host barrier.  Phases A-D ran on each
+     * sphere's own stream, and the only data dependency that crosses streams is
+     * the inter-sphere phase (E): it reads every sphere's freshly-computed relay
+     * outputs and writes into destination spheres' ext_in, which the per-sphere
+     * phases F-H then consume.  Intra-sphere ordering is already guaranteed by
+     * the single stream, so we express just that inter-sphere hand-off with CUDA
+     * events instead of cudaStreamSynchronize -- the host is no longer blocked
+     * mid-step (per-sphere A-D launches overlap, and the step body is left
+     * capture-friendly).  When there are no links there is no cross-stream
+     * dependency at all, so no synchronisation is emitted.  The happens-before
+     * relation is identical to the former host-barrier version, so results are
+     * unchanged (asserted by the equivalence gate).                            */
+    cudaStream_t inter_stream = net->ctx->default_stream;
+    const bool has_links = !net->links.empty();
+    std::vector<cudaEvent_t> ev_ad;
+    if (has_links) {
+        ev_ad.resize(net->spheres.size());
+        for (size_t s = 0; s < net->spheres.size(); ++s) {
+            cudaEventCreateWithFlags(&ev_ad[s], cudaEventDisableTiming);
+            cudaEventRecord(ev_ad[s], net->spheres[s].stream);
+            cudaStreamWaitEvent(inter_stream, ev_ad[s], 0);
+        }
+    }
 
     /* (E) inter-sphere CTC + projection + inject ---------------------------- */
-    cudaStream_t inter_stream = net->ctx->default_stream;
     for (auto& ld : net->links) {
         SphereDev& src = net->spheres[ld.src];
         SphereDev& dst = net->spheres[ld.dst];
@@ -980,7 +1000,17 @@ static cunxonStatus_t step_impl(cunxonNetworkImpl_* net,
         k_intersphere_inject<<<nb, tb, 0, inter_stream>>>(
             dst.ext_in, ld.dst_port_ids, ld.n_dst_ports, ld.contrib);
     }
-    cudaStreamSynchronize(inter_stream);
+    /* Hand the inter-sphere result back to each sphere's stream (F-H consume
+     * the ext_in that inject just wrote) via an event, not a host barrier. */
+    if (has_links) {
+        cudaEvent_t ev_e;
+        cudaEventCreateWithFlags(&ev_e, cudaEventDisableTiming);
+        cudaEventRecord(ev_e, inter_stream);
+        for (auto& sd : net->spheres)
+            cudaStreamWaitEvent(sd.stream, ev_e, 0);
+        cudaEventDestroy(ev_e);
+        for (cudaEvent_t e : ev_ad) cudaEventDestroy(e);
+    }
 
     /* (F+G+H) Activity stats -> neuromod -> membrane (per sphere) ----------
      * The 3 activity-stat reductions stay device-resident in sd.d_stats and
