@@ -70,8 +70,15 @@ CUNXON_API const char* cunxonGetLastError(void);
  *      intra-sphere execution.
  * ============================================================================= */
 
+/** Context creation flags (OR together, or pass 0). */
+#define CUNXON_CTX_ENABLE_STEP_GRAPH 0x1u  /* capture+replay the inference step as
+                                            * a CUDA graph when a network has a
+                                            * single sphere and no links (removes
+                                            * per-launch dispatch overhead). Opt-in;
+                                            * cunxonNetworkStepInfer only. */
+
 /** Create a cuNxon context on a specific CUDA device. Pass -1 to use device 0.
- *  `flags` is reserved for future expansion (pass 0). */
+ *  `flags` is a bitmask of CUNXON_CTX_* (pass 0 for defaults). */
 CUNXON_API cunxonStatus_t cunxonCreateContext(cunxonContext_t* ctx, int device_id,
                                    uint64_t random_seed, uint32_t flags);
 

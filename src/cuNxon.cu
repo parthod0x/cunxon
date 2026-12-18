@@ -31,6 +31,7 @@
 struct cunxonContextImpl_ {
     int        device_id;
     uint64_t   seed;
+    uint32_t   flags;             /* CUNXON_CTX_* creation flags */
     cudaStream_t default_stream;
     /* per-sphere streams are owned by spheres themselves */
 };
@@ -90,7 +91,7 @@ __global__ void k_init_curand(curandState_t* states, int n, uint64_t seed)
  * ============================================================================= */
 extern "C" CUNXON_API
 cunxonStatus_t cunxonCreateContext(cunxonContext_t* out_ctx, int device_id,
-                                   uint64_t random_seed, uint32_t /*flags*/)
+                                   uint64_t random_seed, uint32_t flags)
 {
     if (!out_ctx) return CUNXON_ERR_INVALID_ARGUMENT;
     int n_dev = 0;
@@ -106,6 +107,7 @@ cunxonStatus_t cunxonCreateContext(cunxonContext_t* out_ctx, int device_id,
     if (!impl) return CUNXON_ERR_OUT_OF_MEMORY;
     impl->device_id = chosen;
     impl->seed      = random_seed ? random_seed : 0xC0FFEE12345678ULL;
+    impl->flags     = flags;
     CUNXON_CUDA_CHECK(cudaStreamCreateWithFlags(&impl->default_stream,
                                                 cudaStreamNonBlocking));
     *out_ctx = impl;
@@ -318,6 +320,8 @@ extern "C" CUNXON_API
 cunxonStatus_t cunxonNetworkDestroy(cunxonNetwork_t net)
 {
     if (!net) return CUNXON_ERR_INVALID_ARGUMENT;
+    if (net->infer_exec)  cudaGraphExecDestroy(net->infer_exec);
+    if (net->infer_graph) cudaGraphDestroy(net->infer_graph);
     for (auto& s : net->spheres) cunxon_internal::free_sphere(s);
     for (auto& l : net->links)   cunxon_internal::free_link(l);
     delete net;
@@ -1085,11 +1089,105 @@ static cunxonStatus_t step_impl(cunxonNetworkImpl_* net,
     return CUNXON_OK;
 }
 
+/* =============================================================================
+ *  CUDA-graph inference fast path (single sphere, no links)
+ *
+ *  The forward (inference) pipeline for one sphere is a fixed sequence of device
+ *  ops on that sphere's stream. We capture it once into a CUDA graph and replay
+ *  it each step, removing the per-launch CPU dispatch overhead (~12 launches ->
+ *  1 graph launch). The external-input preparation (clear + sensory scatter) and
+ *  the energy read-back stay OUTSIDE the graph on the host, so only the stable
+ *  kernel sequence is captured. Kernels/grids match step_impl exactly, so the
+ *  numerical result is identical (asserted by the equivalence gate). Opt-in via
+ *  CUNXON_CTX_ENABLE_STEP_GRAPH; only used when spheres==1 and links==0.
+ * ============================================================================= */
+static void launch_sphere_forward_infer(SphereDev& sd, float dt_ms, cudaStream_t st)
+{
+    cudaMemsetAsync(sd.N.branch_sum, 0,
+                    sd.n_total * sd.n_branches * sizeof(float), st);
+    cudaMemsetAsync(sd.N.modulatory_pot, 0, sd.n_total * sizeof(float), st);
+    cudaMemsetAsync(sd.d_energy, 0, sizeof(float), st);
+
+    k_oscillator_advance<<<1, 1, 0, st>>>(sd.O, dt_ms);
+
+    if (sd.n_syn > 0) {
+        int tb = 256, nb = (sd.n_syn + tb - 1) / tb;
+        k_chrono_warp_and_isyn<<<nb, tb, 0, st>>>(
+            sd.N, sd.S, sd.n_syn, sd.p_dev, dt_ms, sd.d_energy);
+    }
+    {
+        int tb = 256, nb = (sd.n_total + tb - 1) / tb;
+        k_dendritic_gather<<<nb, tb, 0, st>>>(
+            sd.N, sd.S, sd.n_total, sd.n_branches, sd.p_dev);
+    }
+    cudaMemsetAsync(sd.d_stats, 0, 3 * sizeof(float), st);
+    {
+        int tb = 256, nb = std::max(1, (sd.n_total + tb - 1) / tb);
+        k_sphere_activity_stats<<<nb, tb, 0, st>>>(
+            sd.N, sd.n_total, sd.d_stats, sd.d_stats + 1, sd.d_stats + 2);
+    }
+    k_neuromod_update<<<1, 1, 0, st>>>(sd.M, sd.p_dev, dt_ms, sd.d_stats, sd.n_total);
+    {
+        int tb = 256, nb = (sd.n_total + tb - 1) / tb;
+        k_membrane_dsn_ctsn_emit<<<nb, tb, 0, st>>>(
+            sd.N, sd.M, sd.O, sd.n_total, sd.p_dev, sd.ext_in, sd.n_in, dt_ms);
+    }
+}
+
+static cunxonStatus_t step_infer_graph(cunxonNetworkImpl_* net,
+                                       const float* const* ext_inputs, float dt_ms)
+{
+    SphereDev& sd = net->spheres[0];
+    cudaStream_t st = sd.stream;
+
+    /* --- host-side input prep (outside the graph) : clear ext_in, scatter the
+     * sensory inputs onto their port slots. Identical to step_impl phase A. --- */
+    cudaMemsetAsync(sd.ext_in, 0, sd.n_total * sizeof(float), st);
+    if (ext_inputs && ext_inputs[0] && sd.n_port_in_sensory > 0) {
+        if ((int)sd.h_port_in_sensory.size() != sd.n_port_in_sensory) {
+            sd.h_port_in_sensory.resize(sd.n_port_in_sensory);
+            cudaMemcpy(sd.h_port_in_sensory.data(), sd.port_in_sensory,
+                       sd.n_port_in_sensory * sizeof(int), cudaMemcpyDeviceToHost);
+        }
+        for (int k = 0; k < sd.n_port_in_sensory; ++k) {
+            float v = ext_inputs[0][k];
+            cudaMemcpyAsync(&sd.ext_in[sd.h_port_in_sensory[k]], &v,
+                            sizeof(float), cudaMemcpyHostToDevice, st);
+        }
+    }
+
+    /* --- capture the forward kernel sequence once, replay thereafter --- */
+    if (!net->infer_graph_ready) {
+        cudaStreamSynchronize(st);              /* finish the input prep first */
+        cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
+        launch_sphere_forward_infer(sd, dt_ms, st);
+        cudaStreamEndCapture(st, &net->infer_graph);
+        if (cudaGraphInstantiate(&net->infer_exec, net->infer_graph, 0) != cudaSuccess) {
+            /* fall back to the direct path if instantiation fails */
+            if (net->infer_graph) { cudaGraphDestroy(net->infer_graph); net->infer_graph = nullptr; }
+            return step_impl(net, ext_inputs, dt_ms, /*training=*/0);
+        }
+        net->infer_graph_ready = true;
+    }
+    cudaGraphLaunch(net->infer_exec, st);
+    cudaDeviceSynchronize();                     /* keep Step* synchronous */
+
+    float e_step = 0.f;
+    cudaMemcpy(&e_step, sd.d_energy, sizeof(float), cudaMemcpyDeviceToHost);
+    net->energy_total += (double)e_step;
+    net->step_index++;
+    return CUNXON_OK;
+}
+
 extern "C" CUNXON_API
 cunxonStatus_t cunxonNetworkStepInfer(cunxonNetwork_t net,
                                       const float* const* ext_inputs,
                                       float dt_ms)
 {
+    if (net && net->finalized && net->ctx
+        && (net->ctx->flags & CUNXON_CTX_ENABLE_STEP_GRAPH)
+        && net->spheres.size() == 1 && net->links.empty())
+        return step_infer_graph(net, ext_inputs, dt_ms);
     return step_impl(net, ext_inputs, dt_ms, /*training=*/0);
 }
 
@@ -1213,6 +1311,15 @@ extern "C" CUNXON_API
 cunxonStatus_t cunxonNetworkReset(cunxonNetwork_t net)
 {
     if (!net) return CUNXON_ERR_INVALID_ARGUMENT;
+    /* Invalidate any captured inference graph; it will be re-captured on the
+     * next StepInfer with the freshly reset dynamic state. */
+    if (net->infer_graph_ready) {
+        if (net->infer_exec)  cudaGraphExecDestroy(net->infer_exec);
+        if (net->infer_graph) cudaGraphDestroy(net->infer_graph);
+        net->infer_exec = nullptr;
+        net->infer_graph = nullptr;
+        net->infer_graph_ready = false;
+    }
     for (auto& sd : net->spheres) {
         int tb = 256, nb = (sd.n_total + tb - 1)/tb;
         if (nb > 0)

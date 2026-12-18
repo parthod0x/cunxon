@@ -195,6 +195,12 @@ struct cunxonNetworkImpl_ {
     /* Pattern memory:  name -> per-sphere input vector + sphere of origin   */
     struct PatternEntry { int sphere_id; std::vector<float> values; };
     std::map<std::string, PatternEntry>  patterns;
+    /* Optional CUDA-graph capture of the single-sphere / no-links INFERENCE step
+     * (enabled via CUNXON_CTX_ENABLE_STEP_GRAPH). The forward kernel sequence is
+     * captured once and replayed, removing per-launch dispatch overhead. */
+    cudaGraph_t      infer_graph       = nullptr;
+    cudaGraphExec_t  infer_exec        = nullptr;
+    bool             infer_graph_ready = false;
 };
 
 
