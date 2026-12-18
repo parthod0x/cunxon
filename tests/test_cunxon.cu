@@ -643,6 +643,20 @@ static bool test_input_validation()
     EXPECT_OK(cunxonNetworkSetSphereInterface(net, sid, good, 4, nullptr, 0,
                                               nullptr, 0, good, 4));
 
+    /* cunxonNetworkListPatterns: a non-NULL names buffer with non-positive
+     * capacity must be rejected, not written out of bounds. Without the guard
+     * the terminator write indexes names_out[names_buf_len - 1] == names_out[-1]
+     * for len 0 (further out for negative len). */
+    int np = -1;
+    char nbuf[8] = {0};
+    EXPECT_OK(cunxonNetworkListPatterns(net, nullptr, 0, &np));   /* size query */
+    EXPECT(np == 0);
+    EXPECT(cunxonNetworkListPatterns(net, nbuf, 0, &np)
+           == CUNXON_ERR_INVALID_ARGUMENT);
+    EXPECT(cunxonNetworkListPatterns(net, nbuf, -4, &np)
+           == CUNXON_ERR_INVALID_ARGUMENT);
+    EXPECT_OK(cunxonNetworkListPatterns(net, nbuf, (int)sizeof(nbuf), &np));
+
     EXPECT_OK(cunxonNetworkDestroy(net));
     EXPECT_OK(cunxonDestroyContext(ctx));
     PASS();

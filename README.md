@@ -32,11 +32,15 @@ determinism-aware gate shows the refactor is bit-identical at a 1-step horizon (
 numerical change) and stays within the engine's own FP-atomic noise floor across a
 1→200-step sweep. Full detail in [PERF.md](PERF.md).
 
-**Correctness — a memory-safety fix.** `cunxonSphereGetReadout` indexed the readout
+**Correctness — memory-safety fixes.** `cunxonSphereGetReadout` indexed the readout
 scratch buffer by raw port IDs (`out[i] = tmp[ids[i]]`) with no bound against `n_total`
 — an out-of-bounds read reachable from the public API with a mis-sized port map;
 degenerate (zero/negative) sphere sizes were also accepted. Both are now validated and
-rejected, with regression tests.
+rejected. Separately, `cunxonNetworkListPatterns` wrote its NUL terminator at
+`names_out[names_buf_len - 1]` without first checking `names_buf_len > 0` — an
+out-of-bounds write (`names_out[-1]`) when called with a non-NULL buffer of non-positive
+capacity, which its sibling `cunxonNetworkGetLayer` already guards against. Now rejected.
+All with regression tests.
 
 Everything below this line is the upstream cuNxon documentation.
 

@@ -1989,6 +1989,12 @@ cunxonStatus_t cunxonNetworkListPatterns(cunxonNetwork_t net,
     if (!net || !n_patterns) return CUNXON_ERR_INVALID_ARGUMENT;
     *n_patterns = (int)net->patterns.size();
     if (!names_out) return CUNXON_OK;
+    /* A non-NULL output buffer must have positive capacity. Without this guard
+     * the terminator write below indexes names_out[names_buf_len - 1], i.e.
+     * names_out[-1] for names_buf_len == 0 (and further out of bounds for a
+     * negative length) — an out-of-bounds write reachable from the public API.
+     * cunxonNetworkGetLayer already guards its name_out write this way. */
+    if (names_buf_len <= 0) return CUNXON_ERR_INVALID_ARGUMENT;
     /* Newline-separated, NUL-terminated. */
     int written = 0;
     for (auto& kv : net->patterns) {
