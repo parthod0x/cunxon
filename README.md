@@ -32,6 +32,13 @@ determinism-aware gate shows the refactor is bit-identical at a 1-step horizon (
 numerical change) and stays within the engine's own FP-atomic noise floor across a
 1→200-step sweep. Full detail in [PERF.md](PERF.md).
 
+**Graph-accelerated inference (opt-in).** For a single-sphere, no-links network,
+`cunxonNetworkStepInfer` can capture the forward kernel sequence into a CUDA graph and
+replay it, removing per-launch dispatch overhead — **~1.12× frozen-weights inference**,
+verified numerically identical to the direct path. Enable with the context flag
+`CUNXON_CTX_ENABLE_STEP_GRAPH`; the default (training / multi-sphere) path is unchanged.
+See [PERF.md](PERF.md).
+
 **Correctness — memory-safety fixes.** `cunxonSphereGetReadout` indexed the readout
 scratch buffer by raw port IDs (`out[i] = tmp[ids[i]]`) with no bound against `n_total`
 — an out-of-bounds read reachable from the public API with a mis-sized port map;

@@ -108,11 +108,38 @@ Measured incrementally (this change vs the table above, paired drift-cancelling,
 | 8       | 1.00× (neutral)           | 12 / 21 |
 
 So removing the host barriers is a real win for low sphere counts (the common
-case) and a wash at high counts — where creating/destroying `N+1` short-lived
-events per step roughly cancels the barrier saving — with no regression anywhere.
-Making the events **persistent** (recorded once at finalise instead of per step)
-would recover the high-sphere case and is also what a CUDA-graph capture of the
-step body would require; that is the natural next step.
+case) and a wash at high counts, with no regression anywhere. (A follow-up that
+made the events **persistent** — recorded once at finalise instead of per step —
+was tested and measured neutral: the per-step event create/destroy was never the
+bottleneck, so the high-sphere case is compute-bound rather than host-bound. It
+was not merged.)
+
+## Graph-accelerated inference
+
+For the single-sphere, no-links case there is no inter-sphere phase and no events
+at all — just a fixed sequence of ~8 kernels and 3 memsets per step. That makes it
+capturable into a **CUDA graph**: `cunxonNetworkStepInfer` captures the forward
+sequence once and replays it with a single `cudaGraphLaunch` thereafter, removing
+the per-launch CPU dispatch overhead. Opt-in via the context flag
+`CUNXON_CTX_ENABLE_STEP_GRAPH`; the external-input prep and the energy read-back
+stay on the host outside the graph, and the launches/grids match `step_impl`
+exactly. `step_impl` and `StepTrain` are untouched, so the default path is
+unchanged.
+
+`bench/graph_bench.cu` validates it directly (the main equivalence gate exercises
+`StepTrain`, not this path): the direct-vs-graph divergence equals the engine's
+own direct-vs-direct FP-atomic noise floor (numerically identical), and the paired
+perf is:
+
+| single sphere (8/256/8) | graph / direct `StepInfer` | faster in |
+|:-----------------------:|:--------------------------:|:---------:|
+| inference step          | **1.12×**                  | 15 / 15 reps |
+
+A real, consistent ~12% for frozen-weights inference, verified equivalent, with
+zero effect on the default (training / multi-sphere) path. Capturing the training
+step (per-step RNG seed + structural-plasticity topology changes) or the
+multi-sphere path (cross-stream capture) would be substantially harder and is left
+as future work.
 
 ## Deliberately not done
 
