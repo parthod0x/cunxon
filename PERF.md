@@ -86,13 +86,38 @@ this confirms the speedup is a property of the code, not of the sampling window:
 The fork is faster in essentially *every* rep, so the ~1.3–1.4× is reproducible
 under proper noise control, independent of the separate-pass table above.
 
+## Follow-up: event-based intra-step sync
+
+The step orchestrator still blocked the host twice *mid*-step — once to wait for
+all spheres' phases A–D before the inter-sphere phase, once to wait for that
+phase before F–H. Only the inter-sphere hand-off actually crosses streams, so
+those `cudaStreamSynchronize` barriers are now expressed with CUDA events
+(`cudaEventRecord` + `cudaStreamWaitEvent`); with no links no synchronisation is
+emitted at all. `Step*` stays **synchronous** (the end-of-step
+`cudaDeviceSynchronize` is untouched), so the API contract is unchanged, and the
+equivalence gate confirms results are identical.
+
+Measured incrementally (this change vs the table above, paired drift-cancelling,
+21 reps, T4):
+
+| spheres | ratio (events / barriers) | faster in |
+|--------:|:-------------------------:|:---------:|
+| 1 (no links) | **1.09×** | 16 / 21 |
+| 2       | **1.06×**                 | 16 / 21 |
+| 4       | 1.03×                     | 15 / 21 |
+| 8       | 1.00× (neutral)           | 12 / 21 |
+
+So removing the host barriers is a real win for low sphere counts (the common
+case) and a wash at high counts — where creating/destroying `N+1` short-lived
+events per step roughly cancels the barrier saving — with no regression anywhere.
+Making the events **persistent** (recorded once at finalise instead of per step)
+would recover the high-sphere case and is also what a CUDA-graph capture of the
+step body would require; that is the natural next step.
+
 ## Deliberately not done
 
 Removing the remaining *internal* end-of-step `cudaDeviceSynchronize` would make
 `Step*` asynchronous — an observable API-contract change — and relies on
 non-blocking-stream accessor-sync surgery with race surface the equivalence gate
-cannot fully cover. The flat speedup across sphere counts shows the remaining
-headroom is small, and the measurement noise (±15–20%) would make a further ~1.1×
-hard to claim credibly. The clean, API-preserving win above is the better,
-upstreamable outcome. (An event-based intra-step sync rework that keeps `Step*`
-synchronous is the right path if that headroom is ever pursued.)
+cannot fully cover. That is intentionally left out to keep the public contract
+and readout semantics identical.
