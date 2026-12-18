@@ -67,6 +67,25 @@ divergence is *smaller* than base's own noise floor.
 The base/ref ranges separate (base's best ≲ ref's worst at 1/2/4 spheres), so the
 win survives the shared-GPU variance rather than being a lucky sample.
 
+### Independent re-verification — drift-cancelling paired method
+
+The table above times base and ref in *separate* passes, which on a shared-tenant
+GPU lets slow throughput drift blur the comparison. `bench/perf_verify.sh`
+re-measures with base and ref **adjacent in time** across 21 reps and reports the
+median of the **per-rep paired ratio** `ref/base` — drift cancels within each
+pair — plus a sign-test win-rate. On a T4 (baseline = the upstream-import commit)
+this confirms the speedup is a property of the code, not of the sampling window:
+
+| spheres | paired ratio ref/base | ref faster in |
+|--------:|:---------------------:|:-------------:|
+| 1       | 1.36×                 | 21 / 21 reps  |
+| 2       | 1.37×                 | 21 / 21 reps  |
+| 4       | 1.41×                 | 21 / 21 reps  |
+| 8       | 1.36×                 | 20 / 21 reps  |
+
+The fork is faster in essentially *every* rep, so the ~1.3–1.4× is reproducible
+under proper noise control, independent of the separate-pass table above.
+
 ## Deliberately not done
 
 Removing the remaining *internal* end-of-step `cudaDeviceSynchronize` would make
