@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cmath>
 #include <vector>
+#include <string>
 #include <algorithm>
 #include <chrono>
 #include <cuda_runtime.h>
